@@ -10,7 +10,7 @@ use iced::widget::scrollable::Scrollbar;
 use iced::widget::text::Ellipsis;
 use iced::widget::{
     Scrollable, button, center, column, container, pane_grid, pick_list, responsive, rich_text,
-    row, rule, scrollable, space, span, stack, svg, text, tooltip,
+    row, rule, scrollable, space, span, stack, svg, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Border, Color, Degrees, Font, Length, Rotation, Shadow, Subscription, Task, Theme,
@@ -24,11 +24,13 @@ use lucide_icons::Icon;
 use std::ffi::CString;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::executor::CustomExecutor;
+use crate::sync::parse_timeout_input;
 use crate::{InterfaceMessage, LogEntry, LogMessage, Origin};
 
 enum Pane {
@@ -65,6 +67,7 @@ fn get_fonts() -> Option<(String, String)> {
 pub fn run(
     gui_tx: UnboundedSender<InterfaceMessage>,
     server_rx: broadcast::Receiver<LogEntry>,
+    default_sync_timeout: Duration,
 ) -> iced::Result {
     let (sans, monospace) = get_fonts().unzip();
 
@@ -76,7 +79,7 @@ pub fn run(
     iced::application(
         move || {
             (
-                State::new(gui_tx.clone(), sans.clone(), monospace.clone()),
+                State::new(gui_tx.clone(), sans.clone(), monospace.clone(), default_sync_timeout),
                 Task::none(),
             )
         },
@@ -117,6 +120,16 @@ struct Style {
     monospace: Font,
 }
 
+struct SyncUi {
+    timeout: Duration,
+    input: Option<String>,
+    error: Option<String>,
+    deadline: Option<Instant>,
+    expired: bool,
+    now: Instant,
+    syncing: Option<usize>,
+}
+
 struct State {
     log: Vec<LogEntry>,
     clients: IndexMap<IpAddr, ClientState>,
@@ -127,6 +140,7 @@ struct State {
     gui_tx: UnboundedSender<InterfaceMessage>,
     style: Style,
     panes: pane_grid::State<Pane>,
+    sync: SyncUi,
 }
 
 fn keybind<M>(key: &str, modifiers: Modifiers, font: Font) -> impl Widget<M> {
@@ -221,6 +235,7 @@ impl State {
         gui_tx: UnboundedSender<InterfaceMessage>,
         font: Option<String>,
         monospace: Option<String>,
+        default_sync_timeout: Duration,
     ) -> Self {
         Self {
             automatic: false,
@@ -316,6 +331,15 @@ impl State {
                 state.maximize(main);
                 state
             },
+            sync: SyncUi {
+                timeout: default_sync_timeout,
+                input: Some(humantime::format_duration(default_sync_timeout).to_string()),
+                error: None,
+                deadline: None,
+                expired: false,
+                now: Instant::now(),
+                syncing: None,
+            },
         }
     }
 
@@ -363,6 +387,19 @@ impl State {
                     }
                     LogMessage::Denied => {
                         entry.address.and_then(|x| self.clients.shift_remove(&x));
+                        Task::none()
+                    }
+                    LogMessage::SyncTimerStarted(d) => {
+                        self.sync.now = Instant::now();
+                        self.sync.deadline = Some(self.sync.now + *d);
+                        Task::none()
+                    }
+                    LogMessage::SyncTimerExpired => {
+                        self.sync.expired = true;
+                        Task::none()
+                    }
+                    LogMessage::Syncing(n) => {
+                        self.sync.syncing = Some(*n);
                         Task::none()
                     }
                     LogMessage::FFmpeg { .. } => Task::none(),
@@ -528,6 +565,23 @@ impl State {
                     return iced::clipboard::write(log.message.to_string()).discard();
                 }
             }
+            Message::SyncInput(value) => {
+                self.sync.input = Some(value);
+                self.sync.error = None;
+            }
+            Message::ConfirmSync => {
+                if let Some(input) = &self.sync.input {
+                    match parse_timeout_input(input) {
+                        Ok(d) => {
+                            self.sync.timeout = d;
+                            self.sync.input = None;
+                            self.send(InterfaceMessage::SetSyncTimeout(d));
+                        }
+                        Err(e) => self.sync.error = Some(e),
+                    }
+                }
+            }
+            Message::SyncTick(now) => self.sync.now = now,
         }
 
         Task::none()
@@ -636,6 +690,8 @@ impl State {
                     .font(self.style.sans.weight(Weight::Semibold))
                     .size(20)
                     .line_height(1.2),
+                space().width(12),
+                self.view_sync_pill(),
                 space().width(Length::Fill),
                 keybind_tooltip(
                     button(Icon::FolderOpen.widget().size(24))
@@ -706,6 +762,51 @@ impl State {
             ]]
         };
 
+        if let Some(input) = &self.sync.input {
+            return center(
+                container(
+                    column![
+                        text("Maximum Sync Timeout").size(20).font(self.style.sans.weight(Weight::Bold)),
+                        text("Duration after the first client sends its first frame (e.g. 1m, 30s, or seconds).").size(14),
+                        text_input("1m", input)
+                            .on_input(Message::SyncInput)
+                            .on_submit(Message::ConfirmSync)
+                            .padding(8),
+                        self.sync.error.as_deref().map(|err| {
+                            text(err).size(13).color(self.style.theme.palette().danger.base.color)
+                        }),
+                        row![
+                            space().width(Length::Fill),
+                            button("Start Server").style(button::primary).on_press(Message::ConfirmSync),
+                        ],
+                    ]
+                    .spacing(12)
+                    .width(380),
+                )
+                .padding(24)
+                .style(custom_tooltip),
+            )
+            .boxed();
+        }
+
+        if let Some(count) = self.sync.syncing {
+            return center(
+                container(
+                    column![
+                        Icon::RefreshCw.widget().size(32),
+                        text("Syncing streams...").size(20).font(self.style.sans.weight(Weight::Bold)),
+                        text(format!("Finalizing and syncing {count} video stream(s). Please wait...")).size(14),
+                    ]
+                    .spacing(10)
+                    .align_x(Alignment::Center)
+                    .width(340),
+                )
+                .padding(24)
+                .style(custom_tooltip),
+            )
+            .boxed();
+        }
+
         pane_grid(&self.panes, move |_, state, maximized| {
             pane_grid::Content::new(match state {
                 Pane::Main => row![content(), (!maximized).then(|| rule::vertical(1))].boxed(),
@@ -719,6 +820,35 @@ impl State {
         .style(|theme| pane_grid::Style {
             ..pane_grid::default(theme)
         })
+        .boxed()
+    }
+
+    fn view_sync_pill(&self) -> impl Widget<Message> + '_ {
+        let p = self.style.theme.palette();
+        let (icon, label, color) = if self.sync.expired {
+            (Icon::TimerOff, "Sync: closed".into(), p.warning.base.color)
+        } else if let Some(deadline) = self.sync.deadline {
+            let rem = deadline.saturating_duration_since(self.sync.now).as_secs();
+            let c = if rem <= 10 { p.warning.base.color } else { p.primary.strong.color };
+            (Icon::Timer, format!("Sync: {:02}:{:02}", rem / 60, rem % 60), c)
+        } else {
+            (
+                Icon::Timer,
+                format!("Sync: {}", humantime::format_duration(self.sync.timeout)),
+                p.background.base.text.scale_alpha(0.75),
+            )
+        };
+
+        container(
+            row![
+                icon.widget().size(16).color(color),
+                text(label).size(14).font(self.style.monospace.weight(Weight::Semibold)).color(color),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(container::bordered_box)
     }
 
     fn view_sidebar(&self) -> impl Widget<Message> + '_ {
@@ -837,14 +967,9 @@ impl State {
             }
         }
 
-        Subscription::batch([
-            iced::window::close_requests()
-                .map(|_| Message::Interface(InterfaceMessage::Shutdown { force: false })),
-            Subscription::run_with(Tmp(server_rx), |server_rx| {
-                BroadcastStream::new(server_rx.0.resubscribe())
-                    .filter_map(async |x| x.ok())
-                    .map(Message::Server)
-            }),
+        let keyboard = if self.sync.input.is_some() || self.sync.syncing.is_some() {
+            Subscription::none()
+        } else {
             iced::keyboard::listen().filter_map(|event| match event {
                 iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
                     Some(match (key.as_ref(), modifiers) {
@@ -870,7 +995,23 @@ impl State {
                     })
                 }
                 _ => None,
+            })
+        };
+
+        Subscription::batch([
+            iced::window::close_requests()
+                .map(|_| Message::Interface(InterfaceMessage::Shutdown { force: false })),
+            Subscription::run_with(Tmp(server_rx), |server_rx| {
+                BroadcastStream::new(server_rx.0.resubscribe())
+                    .filter_map(async |x| x.ok())
+                    .map(Message::Server)
             }),
+            if self.sync.deadline.is_some() && !self.sync.expired {
+                iced::time::every(Duration::from_millis(250)).map(Message::SyncTick)
+            } else {
+                Subscription::none()
+            },
+            keyboard,
         ])
     }
 }
@@ -989,6 +1130,9 @@ enum Message {
     Deselect,
     PaneResized(pane_grid::ResizeEvent),
     CopyLog(usize),
+    SyncInput(String),
+    ConfirmSync,
+    SyncTick(Instant),
 }
 
 impl From<InterfaceMessage> for Message {
@@ -1290,6 +1434,9 @@ fn view_log<'a>(style: &Style, index: usize, entry: &'a LogEntry) -> impl Widget
             LogMessage::Disconnected => "Disconnected".boxed(),
             LogMessage::Accepted => "Accepted".boxed(),
             LogMessage::Denied => "Denied".boxed(),
+            LogMessage::SyncTimerStarted(_) | LogMessage::SyncTimerExpired | LogMessage::Syncing(_) => {
+                text(entry.message.to_string()).boxed()
+            }
             LogMessage::FFmpeg { parts, message, .. } => rich_text(
                 parts
                     .iter()

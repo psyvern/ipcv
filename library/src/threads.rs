@@ -29,7 +29,7 @@ impl FFmpegProgress {
             q: values.remove("stream_0_0_q")?.parse().ok()?,
             bitrate: (values
                 .remove("bitrate")?
-                .trim_suffix("kbits/s")
+                .trim_end_matches("kbits/s")
                 .parse::<f32>()
                 .ok()?
                 * 1024.0
@@ -83,7 +83,7 @@ pub enum StderrMessage {
 
 fn parse_avclass(value: &str) -> Option<(String, u64)> {
     let (a, b) = value.split_once(" @ ")?;
-    let b = b.trim_prefix("0x").trim_prefix("0X");
+    let b = b.trim_start_matches("0x").trim_start_matches("0X");
     let b = u64::from_str_radix(b, 16).ok()?;
     Some((a.to_owned(), b))
 }

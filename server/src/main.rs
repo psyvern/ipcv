@@ -1,8 +1,10 @@
 mod executor;
 mod gui;
 mod logs;
+mod sync;
 
 pub(crate) use crate::logs::*;
+use crate::sync::{SyncState, log_shutdown};
 use clap::Parser;
 use colored::Colorize;
 use crossterm::event::EventStream;
@@ -73,6 +75,9 @@ pub struct Args {
     /// Enable Terminal User Interface (TUI) alongside the GUI
     #[arg(long)]
     pub tui: bool,
+    /// Maximum sync timeout after the first client sends its first frame
+    #[arg(long, value_parser = humantime::parse_duration, default_value = "1m")]
+    sync_timeout: Duration,
 }
 
 #[derive(Debug)]
@@ -309,6 +314,7 @@ async fn loop_iteration(
     clients: &mut IndexMap<IpAddr, ClientInfo>,
     recently_denied: &mut std::collections::HashMap<IpAddr, u16>,
     join_set: &mut JoinSet<IpAddr>,
+    sync: &mut SyncState,
     data_socket: &Arc<UdpSocket>,
     listener: &mut TcpListener,
     log_input: &mut broadcast::Receiver<LogEntry>,
@@ -321,6 +327,8 @@ async fn loop_iteration(
         BinCodec::<ClientInitialMessage, ServerMessage>::default(),
     );
 
+    let pending_deadline = sync.pending_deadline();
+
     select! {
         Ok(entry) = log_input.recv() => {
             if entry.level >= settings.level {
@@ -330,8 +338,16 @@ async fn loop_iteration(
             match entry.address {
                 Some(address) => {
                     if let Some(client) = clients.get_mut(&address)
-                        && let ClientStatus::Connected { log_file, .. } = &mut client.status {
+                        && let ClientStatus::Connected { log_file, directory, .. } = &mut client.status {
                         let _ = writeln!(log_file, "{}", entry.to_file_line());
+                        if matches!(entry.message, LogMessage::Frame { .. })
+                            && let Some(sync_entry) = sync.on_frame(address, directory)
+                        {
+                            let _ = output.send(sync_entry);
+                        }
+                    }
+                    if entry.level >= LogLevel::Warning {
+                        let _ = writeln!(log_file, "[{address}] {}", entry.to_file_line());
                     }
                 },
                 None => {
@@ -339,15 +355,25 @@ async fn loop_iteration(
                 },
             }
         }
+        _ = async {
+            match pending_deadline {
+                Some(d) => tokio::time::sleep_until(d.into()).await,
+                None => std::future::pending().await,
+            }
+        } => {
+            let _ = output.send(sync.on_timer_expired());
+        }
         Ok(cmd) = gui_rx.recv() => {
             match cmd {
+                InterfaceMessage::SetSyncTimeout(_) => {}
                 InterfaceMessage::DisconnectClient(address) => {
                     if let Some(client) = clients.get_mut(&address)
-                        && let ClientStatus::Connected { sender, .. } = &client.status {
+                        && let ClientStatus::Connected { sender, directory, .. } = &client.status {
                             let msg = ServerMessage::Close { force: false };
                             let _ = data_socket_2.send((msg, (address, client.port).into())).await;
                             let _ = sender.send(InfraThreadMessage::Close).await;
 
+                            sync.on_disconnected(address, directory);
                             client.status = ClientStatus::Waiting;
 
                             let _ = output.send(LogEntry::info(address, LogMessage::Disconnected));
@@ -433,6 +459,9 @@ async fn loop_iteration(
                         }
 
                         let _ = output.send(LogEntry::info(address, LogMessage::Accepted));
+                        if let Some(warn) = sync.on_accepted(address, directory.clone()) {
+                            let _ = output.send(warn);
+                        }
 
                         client.status = ClientStatus::Connected {
                             sender: infra_thread_tx,
@@ -483,7 +512,10 @@ async fn loop_iteration(
         }
         Some(x) = join_set.join_next() => {
             if let Ok(address) = x
-                && let Some(_) = clients.shift_remove(&address) {
+                && let Some(info) = clients.shift_remove(&address) {
+                    if let ClientStatus::Connected { directory, .. } = info.status {
+                        sync.on_disconnected(address, &directory);
+                    }
                     let _ = output.send(LogEntry::info(address, LogMessage::Denied));
                 }
         }
@@ -508,6 +540,15 @@ pub async fn server_loop(
 
     let mut log_file = File::create(args.output.join("output.log"))?;
 
+    let sync_timeout = loop {
+        match gui_rx.recv().await {
+            Ok(InterfaceMessage::SetSyncTimeout(timeout)) => break timeout,
+            Ok(InterfaceMessage::Shutdown { .. }) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+    };
+    let mut sync = SyncState::new(sync_timeout);
+
     let socket =
         Arc::new(UdpSocket::bind((library::unspecified_from(args.group), args.port)).await?);
     match args.group {
@@ -529,6 +570,7 @@ pub async fn server_loop(
             &mut clients,
             &mut recently_denied,
             &mut join_set,
+            &mut sync,
             &socket,
             &mut listener,
             &mut log_input,
@@ -539,6 +581,16 @@ pub async fn server_loop(
         .await;
 
         if let Some(force) = force {
+            let synced_count = sync.synced_count();
+            if synced_count > 0 {
+                log_shutdown(
+                    LogEntry::info(None, LogMessage::Syncing(synced_count)),
+                    output,
+                    &mut log_file,
+                    args.level,
+                );
+            }
+
             for (address, info) in clients {
                 if let ClientStatus::Connected { sender, .. } = info.status {
                     let _ = socket_2
@@ -549,6 +601,7 @@ pub async fn server_loop(
             }
 
             join_set.join_all().await;
+            sync.sync_on_shutdown(output, &mut log_file, args.level).await;
             break;
         }
     }
@@ -581,6 +634,8 @@ fn main() -> iced::Result {
     let mut args = Args::parse();
     println!("{args:?}");
 
+    let default_sync_timeout = args.sync_timeout;
+
     args.output = args.output.join(
         ZonedDateTime::now()
             .strftime("%Y-%m-%d %H-%M-%S")
@@ -590,7 +645,7 @@ fn main() -> iced::Result {
     std::fs::create_dir_all(&args.output).unwrap();
 
     let (gui_tx, gui_rx) = futures::channel::mpsc::unbounded();
-    let (mut server_tx, server_rx) = broadcast::channel(32);
+    let (mut server_tx, server_rx) = broadcast::channel(256);
 
     let runtime = Runtime::new().unwrap();
 
@@ -625,13 +680,14 @@ fn main() -> iced::Result {
 
     let _guard = runtime.enter();
 
-    gui::run(gui_tx, server_rx)?;
+    gui::run(gui_tx, server_rx, default_sync_timeout)?;
 
     Ok(())
 }
 
 #[derive(Debug, Clone)]
 pub enum InterfaceMessage {
+    SetSyncTimeout(Duration),
     AcceptClient(IpAddr),
     DisconnectClient(IpAddr),
     AllowClient(IpAddr),

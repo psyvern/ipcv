@@ -1,4 +1,4 @@
-use std::{fmt::Display, net::IpAddr};
+use std::{fmt::Display, net::IpAddr, time::Duration};
 
 use colored::Colorize;
 use itertools::Itertools;
@@ -41,6 +41,10 @@ impl LogEntry {
         Self::new(LogLevel::Info, address, message)
     }
 
+    pub fn warning(address: impl Into<Option<IpAddr>>, message: impl Into<LogMessage>) -> Self {
+        Self::new(LogLevel::Warning, address, message)
+    }
+
     pub fn to_console_line(&self) -> String {
         format!(
             "{}{} {}",
@@ -76,6 +80,9 @@ pub enum LogMessage {
     Disconnected,
     Accepted,
     Denied,
+    SyncTimerStarted(Duration),
+    SyncTimerExpired,
+    Syncing(usize),
     FFmpeg {
         parts: Vec<(String, u64)>,
         message: String,
@@ -111,6 +118,13 @@ impl Display for LogMessage {
             Self::Disconnected => write!(f, "Disconnected"),
             Self::Accepted => write!(f, "Accepted"),
             Self::Denied => write!(f, "Denied"),
+            Self::SyncTimerStarted(d) => {
+                write!(f, "Sync timer started ({})", humantime::format_duration(*d))
+            }
+            Self::SyncTimerExpired => {
+                write!(f, "Sync timer expired; new clients will not be synced")
+            }
+            Self::Syncing(n) => write!(f, "Syncing {n} video stream(s)..."),
             Self::FFmpeg {
                 parts,
                 message,
