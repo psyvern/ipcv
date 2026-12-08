@@ -767,7 +767,7 @@ impl State {
                 container(
                     column![
                         text("Maximum Sync Timeout").size(20).font(self.style.sans.weight(Weight::Bold)),
-                        text("Duration after the first client sends its first frame (e.g. 1m, 30s, or seconds).").size(14),
+                        text("Duration after the first client sends its first frame (e.g. 1m, 30s).").size(14),
                         text_input("1m", input)
                             .on_input(Message::SyncInput)
                             .on_submit(Message::ConfirmSync)
