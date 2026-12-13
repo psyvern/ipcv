@@ -3,8 +3,8 @@ mod gui;
 mod logs;
 
 pub(crate) use crate::logs::*;
+use better_tokio_select::tokio_select;
 use clap::Parser;
-use colored::Colorize;
 use crossterm::event::EventStream;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use futures::SinkExt;
@@ -13,6 +13,8 @@ use futures::channel::mpsc::UnboundedReceiver;
 use indexmap::IndexMap;
 use jiff::ZonedDateTime;
 use jiff::civil::DateTime;
+use library::LogLevel;
+use library::MapSender;
 use library::TermMode;
 use library::is_closing_key;
 use library::messages::ClientMessage;
@@ -20,7 +22,6 @@ use library::messages::ServerMessage;
 use library::messages::{BinCodec, ClientInitialMessage};
 use library::threads::{StderrMessage, stderr_stream, stdout_stream};
 use library::{CustomSender, LogLine};
-use library::{LogLevel, MapSender};
 use send_ctrlc::tokio::InterruptibleChild;
 use send_ctrlc::{Interruptible, InterruptibleCommand};
 use std::io::Write;
@@ -84,6 +85,8 @@ enum ClientStatus {
         log_file: File,
     },
     Waiting,
+    Denied,
+    Disconnected,
 }
 
 #[derive(Debug)]
@@ -91,6 +94,7 @@ struct ClientInfo {
     name: String,
     port: u16,
     time: DateTime,
+    delay: Duration,
     status: ClientStatus,
 }
 
@@ -307,7 +311,6 @@ async fn connection_thread(
 async fn loop_iteration(
     settings: &Args,
     clients: &mut IndexMap<IpAddr, ClientInfo>,
-    recently_denied: &mut std::collections::HashMap<IpAddr, u16>,
     join_set: &mut JoinSet<IpAddr>,
     data_socket: &Arc<UdpSocket>,
     listener: &mut TcpListener,
@@ -321,8 +324,8 @@ async fn loop_iteration(
         BinCodec::<ClientInitialMessage, ServerMessage>::default(),
     );
 
-    select! {
-        Ok(entry) = log_input.recv() => {
+    tokio_select!(match .. {
+        .. if let Ok(entry) = log_input.recv() => {
             if entry.level >= settings.level {
                 println!("{}", entry.to_console_line());
             }
@@ -330,73 +333,89 @@ async fn loop_iteration(
             match entry.address {
                 Some(address) => {
                     if let Some(client) = clients.get_mut(&address)
-                        && let ClientStatus::Connected { log_file, .. } = &mut client.status {
+                        && let ClientStatus::Connected { log_file, .. } = &mut client.status
+                    {
                         let _ = writeln!(log_file, "{}", entry.to_file_line());
                     }
-                },
+                }
                 None => {
                     let _ = writeln!(log_file, "{}", entry.to_file_line());
-                },
+                }
             }
         }
-        Ok(cmd) = gui_rx.recv() => {
-            match cmd {
-                InterfaceMessage::DisconnectClient(address) => {
-                    if let Some(client) = clients.get_mut(&address)
-                        && let ClientStatus::Connected { sender, .. } = &client.status {
-                            let msg = ServerMessage::Close { force: false };
-                            let _ = data_socket_2.send((msg, (address, client.port).into())).await;
-                            let _ = sender.send(InfraThreadMessage::Close).await;
+        .. if let Ok(cmd) = gui_rx.recv() => match cmd {
+            InterfaceMessage::DisconnectClient(address) => {
+                if let Some(client) = clients.get_mut(&address)
+                    && let ClientStatus::Connected { sender, .. } = &client.status
+                {
+                    let msg = ServerMessage::Close { force: false };
+                    let _ = data_socket_2
+                        .send((msg, (address, client.port).into()))
+                        .await;
+                    let _ = sender.send(InfraThreadMessage::Close).await;
 
-                            client.status = ClientStatus::Waiting;
+                    client.status = ClientStatus::Waiting;
 
-                            let _ = output.send(LogEntry::info(address, LogMessage::Disconnected));
-                        }
+                    let _ = output.send(LogEntry::info(address, LogMessage::Disconnected));
                 }
-                InterfaceMessage::AllowClient(address) => {
-                    if let Some(port) = recently_denied.remove(&address) {
-                        let _ = data_socket_2.send((ServerMessage::Allow, (address, port).into())).await;
-                    }
+            }
+            InterfaceMessage::AllowClient(address) => {
+                if let Some(client) = clients.get_mut(&address)
+                    && let ClientStatus::Denied = client.status
+                {
+                    client.status = ClientStatus::Disconnected;
                 }
-                InterfaceMessage::DenyClient(address) => {
-                    if let Some (client) = clients.shift_remove(&address){
-                        let msg = ServerMessage::Close { force: true };
-                        let _ = data_socket_2.send((msg, (address, client.port).into())).await;
-                        recently_denied.insert(address, client.port);
-                        let _ = output.send(LogEntry::info(address, LogMessage::Denied));
-                    }
+            }
+            InterfaceMessage::DenyClient(address) => {
+                if let Some(client) = clients.get_mut(&address) {
+                    let msg = ServerMessage::Close { force: true };
+                    let _ = data_socket_2
+                        .send((msg, (address, client.port).into()))
+                        .await;
+                    client.status = ClientStatus::Denied;
+                    let _ = output.send(LogEntry::info(address, LogMessage::Denied));
                 }
-                InterfaceMessage::AcceptClient(address) => {
-                    let Some(udp_port) = ((settings.port + 1)..(settings.port + 1 + settings.udp_ports as u16))
+            }
+            InterfaceMessage::AcceptClient(address) => {
+                let Some(udp_port) = ((settings.port + 1)..(settings.port + 1 + settings.udp_ports as u16))
                         .find(|port| !clients.iter().any(|(_, x)| matches!(x.status, ClientStatus::Connected { port: x, .. } if x == *port)))
                      else {
                             eprintln!("No UDP port left for {address}");
                             return None;
                         };
 
-                    if let Some(client) = clients.get_mut(&address) {
-
-                        if let Err(e) = data_socket_2.send((
-                            ServerMessage::Open { tcp_port: settings.tcp_port , udp_port, interval: settings.update_interval },
+                if let Some(client) = clients.get_mut(&address) {
+                    if let Err(e) = data_socket_2
+                        .send((
+                            ServerMessage::Open {
+                                tcp_port: settings.tcp_port,
+                                udp_port,
+                                interval: settings.update_interval,
+                            },
                             (address, client.port).into(),
-                        )).await {
-                            eprintln!("Cannot send Open to {address}: {e}");
-                            return None;
-                        }
+                        ))
+                        .await
+                    {
+                        eprintln!("Cannot send Open to {address}: {e}");
+                        return None;
+                    }
 
-                        let (infra_thread_tx, infra_thread_rx) = tokio::sync::mpsc::channel(10);
-                        let directory = settings.output.join(format!(
-                            "{} - {}",
-                            ZonedDateTime::now().strftime("%Y-%m-%d %H-%M-%S"),
-                            client.name,
-                        ));
-                        std::fs::create_dir(&directory);
+                    let (infra_thread_tx, infra_thread_rx) = tokio::sync::mpsc::channel(10);
+                    let directory = settings.output.join(format!(
+                        "{} - {}",
+                        ZonedDateTime::now().strftime("%Y-%m-%d %H-%M-%S"),
+                        client.name,
+                    ));
+                    std::fs::create_dir(&directory);
 
-                        {
-                            //let mut denied = false;
-                            let settings = settings.clone();
+                    {
+                        //let mut denied = false;
+                        let settings = settings.clone();
 
-                            let stream = match tokio::time::timeout(Duration::from_secs(5), listener.accept()).await {
+                        let stream =
+                            match tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                                .await
+                            {
                                 Ok(Ok((stream, _))) => stream,
                                 Ok(Err(e)) => {
                                     eprintln!("Accept failed: {e}");
@@ -404,73 +423,106 @@ async fn loop_iteration(
                                 }
                                 Err(_) => {
                                     clients.shift_remove(&address);
-                                    let _ = output.send(LogEntry::info(address, LogMessage::Denied));
+                                    let _ =
+                                        output.send(LogEntry::info(address, LogMessage::Denied));
                                     return None;
                                 }
                             };
 
-                            let socket = data_socket.clone();
-                            let output = output.clone();
-                            let address = SocketAddr::from((address, client.port));
-                            let client_data = ClientData {
-                                address,
-                                udp_port,
-                                directory: directory.clone(),
-                            };
+                        let socket = data_socket.clone();
+                        let output = output.clone();
+                        let address = SocketAddr::from((address, client.port));
+                        let client_data = ClientData {
+                            address,
+                            udp_port,
+                            directory: directory.clone(),
+                        };
 
-                            let socket = MapSender::new(
-                                UdpFramed::new(socket, BinCodec::encoder()),
-                                move |x| (x, address),
-                            );
-
-                            join_set.spawn(async move {
-                                if let Err(e) = connection_thread(client_data, settings, infra_thread_rx, stream, socket, output).await {
-                                    eprintln!("{e}");
-                                };
-                                address.ip()
+                        let socket =
+                            MapSender::new(UdpFramed::new(socket, BinCodec::encoder()), move |x| {
+                                (x, address)
                             });
 
-                        }
-
-                        let _ = output.send(LogEntry::info(address, LogMessage::Accepted));
-
-                        client.status = ClientStatus::Connected {
-                            sender: infra_thread_tx,
-                            port: udp_port,
-                            log_file: File::create(directory.join("output.log")).unwrap(),
-                            directory,
-                        };
+                        join_set.spawn(async move {
+                            if let Err(e) = connection_thread(
+                                client_data,
+                                settings,
+                                infra_thread_rx,
+                                stream,
+                                socket,
+                                output,
+                            )
+                            .await
+                            {
+                                eprintln!("{e}");
+                            };
+                            address.ip()
+                        });
                     }
-                }
-                InterfaceMessage::OpenFolder(address) => {
-                    match address {
-                        Some(address) => {
-                            if let Some(ClientStatus::Connected { directory, ..}) = clients.get(&address).map(|x| &x.status)
-                                && let Err(e) = open::that_detached(directory) {
-                                eprintln!("Cannot open folder: {e}");
-                            }
-                        }
-                        None => if let Err(e) = open::that_detached(&settings.output) {
-                            eprintln!("Cannot open folder: {e}");
-                        }
-                    }
-                }
-                InterfaceMessage::Shutdown { force } => {
-                    return Some(force);
+
+                    let _ = output.send(LogEntry::info(address, LogMessage::Accepted));
+
+                    client.status = ClientStatus::Connected {
+                        sender: infra_thread_tx,
+                        port: udp_port,
+                        log_file: File::create(directory.join("output.log")).unwrap(),
+                        directory,
+                    };
                 }
             }
-        }
-        Some(Ok((ClientInitialMessage { port, name }, address))) = StreamExt::next(&mut data_socket_2) => {
+            InterfaceMessage::OpenFolder(address) => match address {
+                Some(address) => {
+                    if let Some(ClientStatus::Connected { directory, .. }) =
+                        clients.get(&address).map(|x| &x.status)
+                        && let Err(e) = open::that_detached(directory)
+                    {
+                        eprintln!("Cannot open folder: {e}");
+                    }
+                }
+                None => {
+                    if let Err(e) = open::that_detached(&settings.output) {
+                        eprintln!("Cannot open folder: {e}");
+                    }
+                }
+            },
+            InterfaceMessage::Shutdown { force } => {
+                return Some(force);
+            }
+        },
+        .. if let Some(Ok((
+            ClientInitialMessage {
+                port,
+                name,
+                timestamp,
+            },
+            address,
+        ))) = StreamExt::next(&mut data_socket_2) =>
+        {
+            let delay = ();
             let address = address.ip();
 
-            if !clients.contains_key(&address) {
-                if let Some(denied_port) = recently_denied.get_mut(&address) {
-                    *denied_port = port;
-                    let msg = ServerMessage::Close { force: true };
-                    let _ = data_socket_2.send((msg, (address, port).into())).await;
-                    return None;
+            println!("{clients:#?}");
+
+            if let Some(client) = clients.get_mut(&address) {
+                if matches!(client.status, ClientStatus::Disconnected) {
+                    let _ = output.send(LogEntry::info(
+                        address,
+                        LogMessage::Connected { name: name.clone() },
+                    ));
+
+                    let info = ClientInfo {
+                        name,
+                        port,
+                        time: ZonedDateTime::now().into(),
+                        status: ClientStatus::Waiting,
+                    };
+                    clients.insert(address, info);
                 }
-                let _ = output.send(LogEntry::info(address, LogMessage::Connected { name: name.clone() }));
+            } else {
+                let _ = output.send(LogEntry::info(
+                    address,
+                    LogMessage::Connected { name: name.clone() },
+                ));
 
                 let info = ClientInfo {
                     name,
@@ -481,14 +533,15 @@ async fn loop_iteration(
                 clients.insert(address, info);
             }
         }
-        Some(x) = join_set.join_next() => {
+        .. if let Some(x) = join_set.join_next() => {
             if let Ok(address) = x
-                && let Some(_) = clients.shift_remove(&address) {
-                    let _ = output.send(LogEntry::info(address, LogMessage::Denied));
-                }
+                && let Some(_) = clients.shift_remove(&address)
+            {
+                let _ = output.send(LogEntry::info(address, LogMessage::Denied));
+            }
         }
-        else => return None,
-    }
+        _ => return None,
+    });
 
     None
 }
@@ -516,7 +569,6 @@ pub async fn server_loop(
     }?;
 
     let mut clients = IndexMap::new();
-    let mut recently_denied = std::collections::HashMap::new();
     let mut join_set = JoinSet::new();
     let mut listener =
         TcpListener::bind((library::unspecified_from(args.group), args.tcp_port)).await?;
@@ -527,7 +579,6 @@ pub async fn server_loop(
         let force = loop_iteration(
             &args,
             &mut clients,
-            &mut recently_denied,
             &mut join_set,
             &socket,
             &mut listener,

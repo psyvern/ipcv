@@ -9,6 +9,7 @@ colored.workspace = true
 crossterm.workspace = true
 futures.workspace = true
 hostname.workspace = true
+jiff.workspace = true
 library.path = "../library"
 nokhwa.workspace = true
 send_ctrlc.workspace = true

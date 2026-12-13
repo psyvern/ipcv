@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+better_tokio_select.workspace = true
 bytes.workspace = true
 clap.workspace = true
 colored.workspace = true

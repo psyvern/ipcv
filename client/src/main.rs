@@ -8,8 +8,8 @@ use library::{
     threads::{StderrMessage, stderr_stream},
 };
 use nokhwa::{
-    CallbackCamera,
-    utils::{CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType},
+    Camera,
+    utils::{CameraIndex, RequestedFormat, RequestedFormatType},
 };
 use send_ctrlc::{Interruptible, InterruptibleCommand};
 use std::{
@@ -78,13 +78,9 @@ async fn wait_for_server(
 
     let mut events = key_events();
 
-    let mut denied = false;
-
     loop {
-        if !denied {
-            output.send(&initial_message).await?;
-        }
         let event = events.next().fuse();
+        output.send(&initial_message).await?;
 
         select! {
             Some(Ok(crossterm::event::Event::Key(x))) = event => {
@@ -101,21 +97,8 @@ async fn wait_for_server(
             Some(Ok((msg, address))) = input_socket.next() => {
                 let address = address.ip();
 
-                match msg {
-                    ServerMessage::Open { tcp_port, udp_port, interval } => {
+                if let ServerMessage::Open { tcp_port, udp_port, interval } = msg {
                         return Ok(Some((SocketAddr::new(address, tcp_port),  udp_port, interval, input_socket)));
-                    }
-                    ServerMessage::Close { force } => {
-                        if force {
-                            println!("Connection denied by the server.");
-                            denied = true;
-                        }
-                    },
-                    ServerMessage::Allow => {
-                      println!("Allowed again by the server");
-                      denied = false;
-                    },
-                    _ => {}
                 }
             }
 
@@ -233,7 +216,6 @@ async fn client_thread(
                         heartbeat = tokio::time::interval(x * 10);
                         heartbeat.tick().await;
                     },
-                    ServerMessage::Allow => {}
                 }
             }
             Some(msg) = a_rx.recv() => {
@@ -248,12 +230,7 @@ async fn client_thread(
     Ok(result)
 }
 
-async fn run(args: Args, camera: &mut CallbackCamera) -> std::io::Result<()> {
-    println!(
-        "Using camera: {}",
-        camera.info().human_name().yellow().bold()
-    );
-
+async fn run(args: Args) -> std::io::Result<()> {
     loop {
         let Some((address, udp_port, delay, input_socket)) =
             wait_for_server(args.group, args.port, args.client_name.as_deref()).await?
@@ -298,20 +275,17 @@ async fn main() -> std::io::Result<()> {
     let index = CameraIndex::Index(0);
     let format = RequestedFormat::with_formats(
         RequestedFormatType::AbsoluteHighestFrameRate,
-        &[
-            FrameFormat::RAWRGB,
-            FrameFormat::RAWBGR,
-            FrameFormat::YUYV,
-            FrameFormat::MJPEG,
-        ],
+        nokhwa::utils::frame_formats(),
     );
-    let mut camera = CallbackCamera::new(index, format, |_| {}).unwrap();
-    // camera.open_stream().unwrap();
-    // camera.poll_frame().unwrap();
 
-    let result = run(args, &mut camera).await;
+    let camera = Camera::new(index, format).unwrap();
 
-    camera.stop_stream().unwrap();
+    println!(
+        "Using camera: {}",
+        camera.info().human_name().yellow().bold()
+    );
+    let result = run(args).await;
+
     drop(old_term);
 
     result

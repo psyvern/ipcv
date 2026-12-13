@@ -6,11 +6,10 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::theme::palette::Seed;
 use iced::widget::image::Allocation;
-use iced::widget::scrollable::Scrollbar;
 use iced::widget::text::Ellipsis;
 use iced::widget::{
-    Scrollable, button, center, column, container, pane_grid, pick_list, responsive, rich_text,
-    row, rule, scrollable, space, span, stack, svg, text, tooltip,
+    button, center, column, container, mouse_area, opaque, pane_grid, pick_list, responsive,
+    rich_text, row, rule, scrollable, space, span, stack, svg, text, tooltip,
 };
 use iced::{
     Alignment, Border, Color, Degrees, Font, Length, Rotation, Shadow, Subscription, Task, Theme,
@@ -123,6 +122,7 @@ struct State {
     selected_client: Option<IpAddr>,
     log_level: LogLevel,
     denied: IndexMap<IpAddr, String>,
+    denied_open: bool,
     automatic: bool,
     gui_tx: UnboundedSender<InterfaceMessage>,
     style: Style,
@@ -198,14 +198,15 @@ fn keybind_tooltip<'a, M: 'a>(
 ) -> impl Widget<M> + 'a {
     tooltip(
         content,
-        row![description, keybind(key, modifiers, font)]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .padding(8),
-        tooltip::Position::Bottom,
+        container(
+            row![description, keybind(key, modifiers, font)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        )
+        .padding(8)
+        .style(custom_tooltip),
     )
     .gap(4)
-    .style(custom_tooltip)
 }
 
 impl State {
@@ -281,7 +282,22 @@ impl State {
             ]
             .into(),
             // clients: Default::default(),
-            denied: IndexMap::default(),
+            denied: [
+                (
+                    IpAddr::V4(Ipv4Addr::new(6, 4, 1, 2)),
+                    "aaaaaaaaaaaaaaa".to_owned(),
+                ),
+                (
+                    IpAddr::V4(Ipv4Addr::new(5, 5, 1, 2)),
+                    "aaaaaaaaaaaaaaa".to_owned(),
+                ),
+                (
+                    IpAddr::V4(Ipv4Addr::new(5, 4, 1, 3)),
+                    "aaaaaaaaaaaaaaa".to_owned(),
+                ),
+            ]
+            .into(),
+            denied_open: false,
             gui_tx,
             style: Style {
                 theme: Theme::custom(
@@ -432,6 +448,7 @@ impl State {
                     }
                 }
             }
+            Message::ToggleDenied => self.denied_open.toggle(),
             Message::ToggleAutoAccept => self.automatic = !self.automatic,
             Message::SelectClient(address) => {
                 self.selected_client = Some(address);
@@ -522,7 +539,13 @@ impl State {
                     self.send(InterfaceMessage::OpenFolder(Some(selected)));
                 }
             }
-            Message::Deselect => self.selected_client = None,
+            Message::Escape => {
+                if self.denied_open {
+                    self.denied_open = false;
+                } else {
+                    self.selected_client = None;
+                }
+            }
             Message::CopyLog(index) => {
                 if let Some(log) = self.log.get(index) {
                     return iced::clipboard::write(log.message.to_string()).discard();
@@ -564,67 +587,6 @@ impl State {
             )
             .padding([0, 8]);
 
-            let mut content = column![container(clients).boxed()];
-
-            if !self.denied.is_empty() {
-                const DENIED_ROW_HEIGHT: f32 = 32.0;
-                const DENIED_SPACING: f32 = 8.0;
-                const DENIED_VISIBLE: usize = 2;
-                const DENIED_ITEM_WIDTH: f32 = 460.0;
-                const DENIED_COLUMN_SPACING: f32 = 24.0;
-                const DENIED_MAX_COLUMNS: usize = 3;
-
-                let denied_grid = responsive(move |size| {
-                    let columns = (((size.width + DENIED_COLUMN_SPACING)
-                        / (DENIED_ITEM_WIDTH + DENIED_COLUMN_SPACING))
-                        as usize)
-                        .clamp(1, DENIED_MAX_COLUMNS)
-                        .min(self.denied.len());
-
-                    let entries: Vec<_> = self.denied.iter().collect();
-                    let mut lines = column![].spacing(DENIED_SPACING);
-
-                    for chunk in entries.chunks(columns) {
-                        let mut line = row![].spacing(DENIED_COLUMN_SPACING);
-
-                        for &(&address, host) in chunk {
-                            line = line.push(
-                                row![
-                                    text(host).width(200),
-                                    text(address.to_string()).width(150),
-                                    button("Allow")
-                                        .style(iced::widget::button::success)
-                                        .on_press(InterfaceMessage::AllowClient(address).into()),
-                                ]
-                                .spacing(16)
-                                .width(DENIED_ITEM_WIDTH)
-                                .height(DENIED_ROW_HEIGHT)
-                                .align_y(Alignment::Center),
-                            );
-                        }
-
-                        lines = lines.push(line);
-                    }
-
-                    let visible = entries.len().div_ceil(columns).min(DENIED_VISIBLE) as f32;
-                    let height = visible * DENIED_ROW_HEIGHT + (visible - 1.0) * DENIED_SPACING;
-
-                    container(
-                        Scrollable::with_direction(
-                            lines,
-                            scrollable::Direction::Vertical(Scrollbar::new().spacing(8)),
-                        )
-                        .height(height),
-                    )
-                    .center_x(Length::Fill)
-                })
-                .height(Length::Shrink);
-
-                let denied_list = column![text("Denied clients").size(20), denied_grid].spacing(8);
-
-                content = content.push(denied_list.boxed());
-            }
-
             let header = row![
                 svg(iced::widget::svg::Handle::from_memory(include_bytes!(
                     "../../assets/logo.svg"
@@ -637,6 +599,16 @@ impl State {
                     .size(20)
                     .line_height(1.2),
                 space().width(Length::Fill),
+                keybind_tooltip(
+                    button(Icon::ListX.widget().size(24))
+                        .padding(8)
+                        .style(iced::widget::button::text)
+                        .on_press(Message::ToggleDenied),
+                    "Show denied",
+                    "D",
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    self.style.monospace,
+                ),
                 keybind_tooltip(
                     button(Icon::FolderOpen.widget().size(24))
                         .padding(8)
@@ -700,13 +672,13 @@ impl State {
                     }
                 }),
                 rule::horizontal(2),
-                container(content)
+                container(clients)
                     .center_x(Length::Fill)
                     .center_y(Length::Fill)
             ]]
         };
 
-        pane_grid(&self.panes, move |_, state, maximized| {
+        let grid = pane_grid(&self.panes, move |_, state, maximized| {
             pane_grid::Content::new(match state {
                 Pane::Main => row![content(), (!maximized).then(|| rule::vertical(1))].boxed(),
                 Pane::Sidebar => {
@@ -718,7 +690,49 @@ impl State {
         .on_resize(8, Message::PaneResized)
         .style(|theme| pane_grid::Style {
             ..pane_grid::default(theme)
-        })
+        });
+
+        if self.denied_open {
+            modal(
+                grid,
+                container(column![
+                    text("Denied clients")
+                        .size(20)
+                        .font(self.style.sans.weight(Weight::Semibold)),
+                    space().height(8),
+                    rule::horizontal(2),
+                    container(
+                        scrollable(
+                            column(self.denied.iter().map(|(address, host)| {
+                                row![
+                                    text(host).width(200),
+                                    space().width(Length::Fill),
+                                    text(address.to_string()).width(150),
+                                    space().width(Length::Fill),
+                                    button("Allow")
+                                        .style(iced::widget::button::success)
+                                        .on_press(InterfaceMessage::AllowClient(*address).into()),
+                                ]
+                                .align_y(Alignment::Center)
+                            }))
+                            .padding([8, 0])
+                            .spacing(8),
+                        )
+                        .spacing(8)
+                        .padding(8)
+                        .style(custom_scrollbar),
+                    )
+                ])
+                .padding(padding::all(8).bottom(0))
+                .width(540)
+                .height(540)
+                .style(custom_tooltip),
+                Message::ToggleDenied,
+            )
+            .boxed()
+        } else {
+            grid.boxed()
+        }
     }
 
     fn view_sidebar(&self) -> impl Widget<Message> + '_ {
@@ -865,7 +879,7 @@ impl State {
                         (Key::Named(Named::ArrowRight), Modifiers::NONE) => Message::SelectNext,
                         (Key::Named(Named::ArrowLeft), Modifiers::SHIFT) => Message::SwapPrevious,
                         (Key::Named(Named::ArrowRight), Modifiers::SHIFT) => Message::SwapNext,
-                        (Key::Named(Named::Escape), Modifiers::NONE) => Message::Deselect,
+                        (Key::Named(Named::Escape), Modifiers::NONE) => Message::Escape,
                         _ => return None,
                     })
                 }
@@ -873,6 +887,37 @@ impl State {
             }),
         ])
     }
+}
+
+fn modal<'a, Message>(
+    base: impl Widget<Message> + 'a,
+    content: impl Widget<Message> + 'a,
+    on_blur: Message,
+) -> impl Widget<Message> + 'a
+where
+    Message: Clone + 'a,
+{
+    stack![
+        base,
+        opaque(
+            mouse_area(center(opaque(content)).style(|theme: &Theme| {
+                container::Style {
+                    background: Some(
+                        theme
+                            .palette()
+                            .background
+                            .base
+                            .color
+                            .scale_alpha(0.75)
+                            .into(),
+                    ),
+                    ..container::Style::default()
+                }
+            }))
+            .on_press(on_blur)
+        )
+        .capture_scroll(true)
+    ]
 }
 
 pub fn custom_scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
@@ -977,6 +1022,7 @@ enum Message {
     Move(usize, usize),
     Rotate(IpAddr, bool),
     ToggleSidebar,
+    ToggleDenied,
     ToggleAutoAccept,
     SelectClient(IpAddr),
     SelectLevel(LogLevel),
@@ -986,7 +1032,7 @@ enum Message {
     SwapPrevious,
     RotateCurrent(bool),
     OpenFolderCurrent,
-    Deselect,
+    Escape,
     PaneResized(pane_grid::ResizeEvent),
     CopyLog(usize),
 }
@@ -1268,11 +1314,9 @@ fn view_log<'a>(style: &Style, index: usize, entry: &'a LogEntry) -> impl Widget
                 } => Some(
                     tooltip(
                         Icon::Cast.widget().size(16),
-                        container("Remote message").padding(8),
-                        tooltip::Position::Bottom,
+                        container("Remote message").padding(8).style(custom_tooltip),
                     )
                     .gap(4)
-                    .style(custom_tooltip)
                 ),
                 _ => None,
             }

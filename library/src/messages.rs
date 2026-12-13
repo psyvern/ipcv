@@ -1,6 +1,8 @@
 use std::{fmt::Display, io::Read, marker::PhantomData, time::Duration};
 
 use bytes::{Buf, BufMut, BytesMut};
+use jiff::Timestamp;
+use serde::Deserialize;
 use tokio_util::codec::{Decoder, Encoder};
 use wincode::{SchemaRead, SchemaWrite, config::DefaultConfig, io::std_read::ReadAdapter};
 
@@ -154,7 +156,6 @@ pub enum ServerMessage {
     UpdateInterval(Duration),
     /// Message to keep the connection alive
     Heartbeat,
-    Allow,
 }
 
 /// A message sent from the client to the server
@@ -166,8 +167,9 @@ pub enum ClientMessage {
 }
 
 /// The message a client while waiting for a connection
-#[derive(SchemaRead, SchemaWrite)]
+#[derive(Deserialize, SchemaRead, SchemaWrite)]
 pub struct ClientInitialMessage {
     pub port: u16,
     pub name: String,
+    pub timestamp: Timestamp,
 }
