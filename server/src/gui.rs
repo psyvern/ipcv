@@ -24,6 +24,7 @@ use lucide_icons::Icon;
 use std::ffi::CString;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
 use tokio::sync::broadcast;
@@ -76,6 +77,8 @@ pub fn run(
         None => Font::DEFAULT,
     };
 
+    let server_rx = Arc::new(Mutex::new(Some(server_rx)));
+
     iced::application(
         move || {
             (
@@ -100,7 +103,7 @@ pub fn run(
         },
         ..Default::default()
     })
-    .subscription(move |state| state.subscription(server_rx.resubscribe()))
+    .subscription(move |state| state.subscription(server_rx.clone()))
     .theme(State::theme)
     .executor::<CustomExecutor>()
     .run()
@@ -958,10 +961,13 @@ impl State {
         ]
     }
 
-    fn subscription(&self, server_rx: broadcast::Receiver<LogEntry>) -> Subscription<Message> {
-        struct Tmp(broadcast::Receiver<LogEntry>);
+    fn subscription(
+        &self,
+        server_rx: Arc<Mutex<Option<broadcast::Receiver<LogEntry>>>>,
+    ) -> Subscription<Message> {
+        struct ServerRx(Arc<Mutex<Option<broadcast::Receiver<LogEntry>>>>);
 
-        impl Hash for Tmp {
+        impl Hash for ServerRx {
             fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
                 0.hash(state);
             }
@@ -1001,10 +1007,20 @@ impl State {
         Subscription::batch([
             iced::window::close_requests()
                 .map(|_| Message::Interface(InterfaceMessage::Shutdown { force: false })),
-            Subscription::run_with(Tmp(server_rx), |server_rx| {
-                BroadcastStream::new(server_rx.0.resubscribe())
-                    .filter_map(async |x| x.ok())
-                    .map(Message::Server)
+            Subscription::run_with(ServerRx(server_rx), |server_rx| {
+                let rx = server_rx
+                    .0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("server subscription initialized more than once");
+                BroadcastStream::new(rx).filter_map(async |x| match x {
+                    Ok(entry) => Some(Message::Server(entry)),
+                    Err(e) => {
+                        eprintln!("GUI broadcast receiver lagged: {e}");
+                        None
+                    }
+                })
             }),
             if self.sync.deadline.is_some() && !self.sync.expired {
                 iced::time::every(Duration::from_millis(250)).map(Message::SyncTick)
