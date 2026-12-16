@@ -42,14 +42,27 @@ use tokio::{net::UdpSocket, select};
 use tokio_util::codec::FramedRead;
 use tokio_util::udp::UdpFramed;
 
+fn default_interface() -> Ipv4Addr {
+    #[cfg(windows)]
+    if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        && sock.connect(("8.8.8.8", 80)).is_ok()
+        && let Ok(SocketAddr::V4(addr)) = sock.local_addr()
+    {
+        return *addr.ip();
+    }
+
+    Ipv4Addr::UNSPECIFIED
+}
+
 #[derive(Debug, Clone, Parser)]
 pub struct Args {
     /// Multicast group to join
     #[arg(long, short, default_value = "224.1.1.1")]
     group: IpAddr,
-    /// Local IPv4 interface to bind for multicast, use IP of the adapter connected to LAN.
-    /// Specific fix for Windows, otherwise leave as default.
-    #[arg(long, short = 'i', default_value = "0.0.0.0")]
+    /// Local IPv4 interface to bind for multicast.
+    /// On Windows, defaults to the local IPv4 address of the default-route adapter;
+    /// on other platforms, defaults to 0.0.0.0.
+    #[arg(long, short = 'i', default_value_t = default_interface())]
     interface: Ipv4Addr,
     /// Communication port (must be the same in clients)
     #[arg(long, short, default_value_t = 5007)]
