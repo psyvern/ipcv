@@ -304,15 +304,21 @@ async fn connection_thread(
             _ = interval_2.tick() => {
                 let _ = socket.send(ServerMessage::Heartbeat).await;
             }
-            Some(Ok(amount)) = reader.next() => {
-                match amount {
-                    ClientMessage::Log(LogLine { level, parts, message}) => {
-                        output.send(LogEntry::new(level, client.address.ip(), LogMessage::FFmpeg { parts, message, origin: Origin::Remote }));
+            msg = reader.next() => {
+                match msg {
+                    Some(Ok(ClientMessage::Log(LogLine { level, parts, message }))) => {
+                        let _ = output.send(LogEntry::new(level, client.address.ip(), LogMessage::FFmpeg { parts, message, origin: Origin::Remote }));
                     }
-                    ClientMessage::Progress(message) => {
-                        output.send(LogEntry::trace(client.address.ip(), LogMessage::Progress(message)));
+                    Some(Ok(ClientMessage::Progress(message))) => {
+                        let _ = output.send(LogEntry::trace(client.address.ip(), LogMessage::Progress(message)));
                     }
-                    ClientMessage::Close => break,
+                    Some(Ok(ClientMessage::Close)) | None => break,
+                    Some(Err(e)) => {
+                        let _ = output.send(LogEntry::warning(
+                            client.address.ip(),
+                            format!("Failed to receive/decode TCP message: {e}"),
+                        ));
+                    }
                 }
             }
         }
@@ -502,25 +508,35 @@ async fn loop_iteration(
                 }
             }
         }
-        Some(Ok((ClientInitialMessage { port, name }, address))) = StreamExt::next(&mut data_socket_2) => {
-            let address = address.ip();
+        Some(result) = StreamExt::next(&mut data_socket_2) => {
+            match result {
+                Ok((ClientInitialMessage { port, name }, address)) => {
+                    let address = address.ip();
 
-            if !clients.contains_key(&address) {
-                if let Some(denied_port) = recently_denied.get_mut(&address) {
-                    *denied_port = port;
-                    let msg = ServerMessage::Close { force: true };
-                    let _ = data_socket_2.send((msg, (address, port).into())).await;
-                    return None;
+                    if !clients.contains_key(&address) {
+                        if let Some(denied_port) = recently_denied.get_mut(&address) {
+                            *denied_port = port;
+                            let msg = ServerMessage::Close { force: true };
+                            let _ = data_socket_2.send((msg, (address, port).into())).await;
+                            return None;
+                        }
+                        let _ = output.send(LogEntry::info(address, LogMessage::Connected { name: name.clone() }));
+
+                        let info = ClientInfo {
+                            name,
+                            port,
+                            time: ZonedDateTime::now().into(),
+                            status: ClientStatus::Waiting,
+                        };
+                        clients.insert(address, info);
+                    }
                 }
-                let _ = output.send(LogEntry::info(address, LogMessage::Connected { name: name.clone() }));
-
-                let info = ClientInfo {
-                    name,
-                    port,
-                    time: ZonedDateTime::now().into(),
-                    status: ClientStatus::Waiting,
-                };
-                clients.insert(address, info);
+                Err(e) => {
+                    let _ = output.send(LogEntry::warning(
+                        None,
+                        format!("Failed to receive/decode UDP packet: {e}"),
+                    ));
+                }
             }
         }
         Some(x) = join_set.join_next() => {
